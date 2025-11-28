@@ -48,7 +48,9 @@
     
     /* CHART */
     #chart-container { flex: 1; position: relative; }
-    
+    .loading-overlay { position: absolute; inset:0; background:rgba(0,0,0,0.8); display:flex; justify-content:center; align-items:center; z-index:5; pointer-events:none; opacity:0; transition:0.3s; }
+    .loading-overlay.visible { opacity:1; }
+
     /* LOGS */
     .signals-panel { height: 220px; background: var(--panel); border-top: 1px solid var(--border); display: flex; flex-direction: column; }
     .panel-header { padding: 10px 20px; font-size: 0.75rem; font-weight: 700; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
@@ -78,7 +80,7 @@
       body { flex-direction: column; }
       .sidebar { width: 100%; height: 200px; order: 2; }
       .main { height: 60vh; order: 1; }
-      .signals-panel { display: none; } /* Hide logs on mobile to save space */
+      .signals-panel { display: none; }
     }
   </style>
 </head>
@@ -90,7 +92,7 @@
       <h3>☁️ JSONBin Cloud Sync</h3>
       <p style="font-size:0.8rem; color:var(--muted); margin-bottom:15px;">Inserisci i dati di jsonbin.io per salvare lo storico.</p>
       <div class="input-group">
-        <label>Bin ID (X-Master-Key non richiesta in lettura se pubblico)</label>
+        <label>Bin ID</label>
         <input type="text" id="binIdInput" placeholder="es: 654a... (Bin ID)">
       </div>
       <div class="input-group">
@@ -105,10 +107,12 @@
   <!-- SIDEBAR -->
   <div class="sidebar">
     <div class="logo">
-      <span>QUANTUM PRO v3</span>
+      <span>QUANTUM PRO v3.1</span>
       <div class="cloud-status" id="cloudIndicator" onclick="openModal()" title="Cloud Status"></div>
     </div>
-    <div class="market-list" id="marketList"></div>
+    <div class="market-list" id="marketList">
+      <div style="padding:20px; color:var(--muted); text-align:center">Inizializzazione...</div>
+    </div>
   </div>
 
   <!-- MAIN -->
@@ -125,7 +129,11 @@
       </div>
     </div>
     
-    <div id="chart-container"></div>
+    <div id="chart-container">
+      <div id="loading" class="loading-overlay visible">
+        <div style="color:white">Caricamento Dati Storici (via Proxy)...</div>
+      </div>
+    </div>
     
     <div class="signals-panel">
       <div class="panel-header">
@@ -158,28 +166,43 @@
     // --- INIT ---
     async function init() {
       setupChart();
-      loadLocalConfig(); // Carica API Key dal browser
+      loadLocalConfig();
       
-      if (state.cloud.enabled) await fetchFromCloud(); // Scarica storico
+      if (state.cloud.enabled) await fetchFromCloud();
       
-      // Init CCXT per storico iniziale
-      const exchange = new ccxt.binance({ enableRateLimit: true });
+      // FIX: Configurazione CCXT con CORS Proxy per GitHub Pages
+      const exchange = new ccxt.binance({ 
+        enableRateLimit: true,
+        proxy: 'https://corsproxy.io/?' // <--- FIX CORS IMPORTANTE
+      });
       
-      // Load initial sequential data
       console.log('Initializing Market Data...');
+      
+      // Carica storico (uno per uno per non intasare il proxy)
       for (const pair of CONFIG.pairs) {
         try {
+          // Aggiorna UI loading
+          const loadingText = document.querySelector('#loading div');
+          if(loadingText) loadingText.textContent = `Caricamento ${pair}...`;
+
           const ohlcv = await exchange.fetchOHLCV(pair, CONFIG.timeframe, undefined, 100);
           const candles = ohlcv.map(c => ({ time: c[0]/1000, open:c[1], high:c[2], low:c[3], close:c[4], volume:c[5] }));
           
           state.marketData[pair] = { candles, analysis: analyze(candles) };
-        } catch(e) { console.error(`Error loading ${pair}`, e); }
+        } catch(e) { 
+          console.error(`Errore storico ${pair} (CORS/Network):`, e);
+          // Fallback: array vuoto se fallisce, il WebSocket riempirà i dati live
+          state.marketData[pair] = { candles: [], analysis: { score: 50, rsi: 50, price: 0 } };
+        }
         renderMarketList();
       }
       
+      // Rimuovi Loading
+      document.getElementById('loading').classList.remove('visible');
+      
       updateChartData(state.activePair);
       startWebSocket();
-      renderLogs(); // Mostra log scaricati dal cloud
+      renderLogs();
     }
 
     // --- JSON BIN INTEGRATION ---
@@ -201,7 +224,6 @@
         });
         if (res.ok) {
           const data = await res.json();
-          // Merge history (keep simple for now: overwrite local with cloud)
           if (data.record && data.record.signals) {
             state.signalsHistory = data.record.signals;
           }
@@ -219,7 +241,7 @@
         document.getElementById('syncBtn').textContent = '⬆️ UP...';
         const payload = {
           timestamp: Date.now(),
-          signals: state.signalsHistory.slice(0, 100) // Salva ultimi 100
+          signals: state.signalsHistory.slice(0, 100)
         };
         
         await fetch(`${CONFIG.binUrl}/${state.cloud.id}`, {
@@ -238,7 +260,6 @@
     function saveConfig() {
       const id = document.getElementById('binIdInput').value.trim();
       const key = document.getElementById('apiKeyInput').value.trim();
-      
       if (id && key) {
         state.cloud = { id, key, enabled: true };
         localStorage.setItem('quantum_config', JSON.stringify({ cloud: state.cloud }));
@@ -250,10 +271,11 @@
 
     // --- TRADING ENGINE ---
     function analyze(candles) {
+      if (!candles || candles.length < 15) return { score: 50, rsi: 50, price: 0 };
+      
       const closes = candles.map(c => c.close);
       const last = closes[closes.length-1];
       
-      // Simple Indicators
       const rsi = calcRSI(closes);
       const bb = calcBB(closes);
       
@@ -263,9 +285,8 @@
       if (last < bb.lower) score += 15;
       if (last > bb.upper) score -= 15;
       
-      // Volatility Boost
       const vol = (bb.upper - bb.lower) / bb.middle;
-      if (vol > 0.05) score += (score > 50 ? 5 : -5); // Expand trends
+      if (vol > 0.05) score += (score > 50 ? 5 : -5);
 
       return { score: Math.max(0, Math.min(100, score)), rsi, price: last };
     }
@@ -279,24 +300,27 @@
       };
 
       const data = state.marketData[symbol];
-      const lastC = data.candles[data.candles.length-1];
-
-      // Update or Push
-      if (candle.time === lastC.time) {
-        data.candles[data.candles.length-1] = candle;
-      } else {
+      
+      // Se non abbiamo storico (causa proxy lento/fallito), inizializziamo
+      if (!data.candles.length) {
         data.candles.push(candle);
-        if(data.candles.length > 150) data.candles.shift();
-        // New Candle Closed -> Trigger Full Analysis
-        const analysis = analyze(data.candles);
-        data.analysis = analysis;
-        checkForSignals(symbol, analysis);
+      } else {
+        const lastC = data.candles[data.candles.length-1];
+        if (candle.time === lastC.time) {
+          data.candles[data.candles.length-1] = candle;
+        } else {
+          data.candles.push(candle);
+          if(data.candles.length > 150) data.candles.shift();
+          const analysis = analyze(data.candles);
+          data.analysis = analysis;
+          checkForSignals(symbol, analysis);
+        }
       }
 
-      // UI Update
+      // Live UI Update
       if (symbol === state.activePair) {
-        candleSeries.update(candle);
-        volumeSeries.update({ time: candle.time, value: candle.volume, color: candle.close >= candle.open ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)' });
+        candleSeries.setData(data.candles); // Redraw per sicurezza in caso di gap
+        volumeSeries.setData(data.candles.map(c => ({ time: c.time, value: c.volume, color: c.close >= c.open ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)' })));
         document.getElementById('activePrice').textContent = `$${candle.close}`;
       }
     }
@@ -307,24 +331,21 @@
       else if (analysis.score <= 20) type = 'STRONG SELL';
       
       if (type) {
-        const signal = { symbol, type, price: analysis.price, score: analysis.score, time: Date.now() };
-        // Avoid duplicates (spam protection)
         const last = state.signalsHistory[0];
-        if (!last || last.symbol !== symbol || (Date.now() - last.time > 3600000)) { // 1h cooldown per symbol
-          addSignal(signal);
+        if (!last || last.symbol !== symbol || (Date.now() - last.time > 3600000)) {
+          addSignal({ symbol, type, price: analysis.price, score: analysis.score, time: Date.now() });
         }
       }
-      renderMarketList(); // Update scores UI
+      renderMarketList();
     }
 
     function addSignal(signal) {
       state.signalsHistory.unshift(signal);
       renderLogs();
       playAlert(signal.type.includes('BUY'));
-      saveToCloud(); // Auto-save on critical event
+      saveToCloud();
     }
 
-    // --- WEBSOCKET ---
     function startWebSocket() {
       const streams = CONFIG.pairs.map(p => `${p.replace('/','').toLowerCase()}@kline_${CONFIG.timeframe}`).join('/');
       socket = new WebSocket(`wss://stream.binance.com:9443/stream?streams=${streams}`);
@@ -334,8 +355,7 @@
         const symbol = CONFIG.pairs.find(p => p.replace('/','').toLowerCase() === msg.data.s.toLowerCase());
         if(symbol) processStream(symbol, msg.data.k);
       };
-      
-      socket.onclose = () => setTimeout(startWebSocket, 5000); // Reconnect
+      socket.onclose = () => setTimeout(startWebSocket, 5000);
     }
 
     // --- UI HELPERS ---
@@ -356,8 +376,11 @@
       state.activePair = pair;
       const data = state.marketData[pair];
       if(!data) return;
-      candleSeries.setData(data.candles);
-      volumeSeries.setData(data.candles.map(c => ({ time: c.time, value: c.volume, color: c.close >= c.open ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)' })));
+      // Se i dati sono pronti, renderizzali
+      if(data.candles.length > 0) {
+        candleSeries.setData(data.candles);
+        volumeSeries.setData(data.candles.map(c => ({ time: c.time, value: c.volume, color: c.close >= c.open ? 'rgba(16,185,129,0.3)' : 'rgba(239,68,68,0.3)' })));
+      }
       document.getElementById('activePair').textContent = pair;
       renderMarketList();
     }
@@ -375,7 +398,7 @@
               <div class="coin-name">${p}</div>
               <div class="score-badge" style="background:${color}; color:white">${s}</div>
             </div>
-            <div class="coin-price">$${data.analysis.price}</div>
+            <div class="coin-price">$${data.analysis.price || '...'}</div>
           </div>
         `;
       }).join('');
@@ -407,7 +430,7 @@
 
     // --- UTILS ---
     function calcRSI(prices, period=14) {
-      // Simplified RSI for speed
+      if(prices.length < period) return 50;
       let gains=0, losses=0;
       for(let i=1; i<prices.length; i++) {
         const diff = prices[i]-prices[i-1];
@@ -417,6 +440,7 @@
       return 100 - (100/(1+rs)) || 50;
     }
     function calcBB(prices, period=20) {
+      if(prices.length < period) return { upper:0, lower:0, middle:0 };
       const slice = prices.slice(-period);
       const sma = slice.reduce((a,b)=>a+b,0)/period;
       const std = Math.sqrt(slice.reduce((a,b)=>a+Math.pow(b-sma,2),0)/period);
@@ -436,7 +460,6 @@
       osc.start(); osc.stop(audioCtx.currentTime+0.3);
     }
 
-    // UI Actions
     function openModal() { document.getElementById('configModal').style.display = 'flex'; }
     function closeModal() { document.getElementById('configModal').style.display = 'none'; }
     function manualSync() { fetchFromCloud(); saveToCloud(); }
